@@ -8,6 +8,11 @@ This changelog is inferred from release bump commits in git history (for example
 
 ### Fixed
 
+- **terminal:** Avoid UI freezes when a TUI opens an image preview. The image
+  addon re-decoded the full image for every Kitty placement, so tiled previews
+  (yazi, opencode) blocked the WebView main thread. An idempotent postinstall
+  patch caches decoded bitmaps per image, reuses them across placements with a
+  bounded LRU, and rejects oversized rasters before decoding.
 - **easter-egg:** The Friday Night greeting now triggers when the app stays
   open across the Friday-noon boundary. The previous single long timer could be
   throttled or frozen by WebView2/Chromium while the window was backgrounded, so
