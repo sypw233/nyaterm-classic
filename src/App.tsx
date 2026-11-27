@@ -92,10 +92,7 @@ import { updateConnectionAutoIconAfterSessionStart } from "./lib/connectionAutoI
 import { getDynamicTitle, startDynamicTitles, useDynamicTitles } from "./lib/dynamicTabTitles";
 import { getErrorMessage, shouldPromptConnectionEditOnFailure } from "./lib/errors";
 import { blockMainThread } from "./lib/freezeDemo";
-import {
-  consumeFridayEgg,
-  msUntilNextFridayNoon,
-} from "./lib/fridayEasterEgg";
+import { consumeFridayEgg } from "./lib/fridayEasterEgg";
 import {
   type ExternalConnectionResolution,
   findExternalConnectionMatches,
@@ -383,24 +380,33 @@ function App() {
     t,
   ]);
 
-  // Friday-night easter egg: show once per Friday, on startup (if it is already
-  // Friday night) or exactly when the clock reaches a Friday noon while the
-  // app stays open. consumeFridayEgg() also records the marker so the greeting
-  // never repeats on the same date.
+  // Friday-night easter egg: show once per Friday. A single long setTimeout is
+  // unreliable here — WebView2/Chromium throttles or freezes timers in windows
+  // that are unfocused/backgrounded for long periods, so an app left open across
+  // the Friday-noon boundary can miss it until restart. Poll periodically and
+  // re-check whenever the window regains focus or becomes visible; consumeFridayEgg
+  // records the marker so these repeated checks show the greeting at most once.
   useEffect(() => {
     if (!settingsLoaded || isLocked) return;
     const enabled = appSettings.general.easter_eggs_enabled !== false;
 
-    if (consumeFridayEgg(new Date(), enabled)) {
-      setShowFridayEasterEgg(true);
-      return;
-    }
-
-    const delay = msUntilNextFridayNoon(new Date());
-    const timer = setTimeout(() => {
+    const check = () => {
       if (consumeFridayEgg(new Date(), enabled)) setShowFridayEasterEgg(true);
-    }, delay);
-    return () => clearTimeout(timer);
+    };
+    check();
+
+    const interval = window.setInterval(check, 30_000);
+    const onFocus = () => check();
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") check();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [settingsLoaded, isLocked, appSettings.general.easter_eggs_enabled]);
 
   const {

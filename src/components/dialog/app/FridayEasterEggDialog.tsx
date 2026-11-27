@@ -1,4 +1,4 @@
-import { type CSSProperties, useMemo } from "react";
+import { type CSSProperties, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -30,6 +30,11 @@ interface FridayEasterEggDialogProps {
 
 export function FridayEasterEggDialog({ open, onOpenChange }: FridayEasterEggDialogProps) {
   const confetti = useMemo(() => CONFETTI, []);
+  const [imageFailed, setImageFailed] = useState(false);
+  // Keep the GIF remote so it is not embedded in the app bundle. The dialog
+  // still shows the greeting (with a small fallback) if the network is blocked.
+  const gifSrc =
+    "https://raw.githubusercontent.com/sypw233/nyaterm-classic/main/docs/images/friday-night.gif";
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
@@ -67,11 +72,21 @@ export function FridayEasterEggDialog({ open, onOpenChange }: FridayEasterEggDia
         </div>
 
         <div className="relative z-10 flex justify-center">
-          <img
-            src="https://raw.githubusercontent.com/sypw233/nyaterm-classic/main/docs/images/friday-night.gif"
-            alt="Friday Night"
-            className="max-h-56 w-auto max-w-full rounded-lg border-2 border-fuchsia-400/50 shadow-[0_0_24px_rgba(255,46,136,0.45)]"
-          />
+          {imageFailed ? (
+            <div
+              aria-label="Friday Night"
+              className="df-friday-line flex h-40 w-72 items-center justify-center rounded-lg border-2 border-fuchsia-400/50 text-2xl font-bold"
+            >
+              🕺✨
+            </div>
+          ) : (
+            <img
+              src={gifSrc}
+              alt="Friday Night"
+              onError={() => setImageFailed(true)}
+              className="max-h-56 w-auto max-w-full rounded-lg border-2 border-fuchsia-400/50 shadow-[0_0_24px_rgba(255,46,136,0.45)]"
+            />
+          )}
         </div>
 
         <DialogFooter className="relative z-10 justify-center">

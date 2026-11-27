@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 This changelog is inferred from release bump commits in git history (for example `chore: bump version to vX.Y.Z`) and grouped by Conventional Commit type.
 
+## [Unreleased]
+
+### Fixed
+
+- **easter-egg:** The Friday Night greeting now triggers when the app stays
+  open across the Friday-noon boundary. The previous single long timer could be
+  throttled or frozen by WebView2/Chromium while the window was backgrounded, so
+  it only fired after a restart. It now checks periodically and on window
+  focus/visibility regain.
+- **easter-egg:** The Friday Night dialog keeps its GIF as a small inline
+  fallback if the remotely hosted animation cannot be loaded, so the greeting
+  is never left with an empty image area.
+
 ## [1.3.13] - 2026-11-27
 
 A maintenance release fixing several rendering and shortcut issues. Not a 2.x sync.
