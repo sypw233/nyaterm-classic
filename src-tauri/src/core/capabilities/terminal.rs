@@ -373,6 +373,25 @@ async fn execute_raw_cli_command(
         }
     };
 
+    let result = build_raw_cli_result(&raw);
+    // Raw CLI completion is inferred from the device prompt. When the prompt
+    // could not be confirmed (idle output, interactive wait, truncation) the
+    // captured text is still a successful observation: the note above already
+    // records the uncertainty. Returning it as an error would mislabel a valid
+    // `invalid_argument` failure and make callers discard output that was
+    // captured correctly, so keep it a successful result with no exit status.
+    manager.append_recent_output(&request.session_id, &result.output);
+    emit_end(presentation.as_ref(), &request.session_id, &result);
+    Ok(result)
+}
+
+/// Combine captured raw CLI output and its completion note into one result.
+/// Every completion mode is a successful observation: `exit_code` stays `None`
+/// because raw CLI sessions have no shell exit status, and `description()`
+/// records when the prompt was not confirmed.
+fn build_raw_cli_result(
+    raw: &crate::core::capture::raw::RawCaptureResult,
+) -> TerminalExecuteResult {
     let output = strip_ansi_escapes::strip_str(&raw.output);
     let mut text = if raw.end.description().is_empty() {
         output
@@ -387,22 +406,12 @@ async fn execute_raw_cli_command(
     if raw.source_truncated {
         text.push_str("\n(captured output was truncated)");
     }
-    let successful = raw.end == nyaterm_core::core::raw_cli_capture::RawCliEnd::Prompt;
-    let result = TerminalExecuteResult {
+    TerminalExecuteResult {
         output: text,
         exit_code: None,
         duration_ms: raw.duration_ms,
         timed_out: false,
         source_truncated: raw.source_truncated,
-    };
-    manager.append_recent_output(&request.session_id, &result.output);
-    if successful {
-        emit_end(presentation.as_ref(), &request.session_id, &result);
-        Ok(result)
-    } else {
-        let error = AppError::Config(result.output.clone());
-        emit_end(presentation.as_ref(), &request.session_id, &result);
-        Err(error)
     }
 }
 
@@ -464,5 +473,49 @@ fn emit_end(
                 truncated,
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nyaterm_core::core::raw_cli_capture::RawCliEnd;
+
+    use super::*;
+    use crate::core::capture::raw::RawCaptureResult;
+
+    fn captured(end: RawCliEnd, output: &str) -> RawCaptureResult {
+        RawCaptureResult {
+            output: output.to_string(),
+            end,
+            duration_ms: 42,
+            source_truncated: false,
+        }
+    }
+
+    #[test]
+    fn unconfirmed_raw_cli_output_is_a_successful_observation() {
+        // A prompt that was overwritten by long output yields IdleUnconfirmed.
+        // The captured text must stay in the result with the explicit note, not
+        // be turned into a Config error that callers render as a failed call.
+        let result = build_raw_cli_result(&captured(
+            RawCliEnd::IdleUnconfirmed,
+            "kernel log line\nconsole:/ # ",
+        ));
+        assert_eq!(result.exit_code, None);
+        assert_eq!(result.duration_ms, 42);
+        assert_eq!(
+            result.output,
+            "kernel log line\nconsole:/ # \nOutput is idle but completion is unconfirmed; command may still be running"
+        );
+    }
+
+    #[test]
+    fn confirmed_prompt_keeps_its_description() {
+        let result = build_raw_cli_result(&captured(RawCliEnd::Prompt, ""));
+        assert_eq!(
+            result.output,
+            "CLI prompt returned; command success and exit code are unknown"
+        );
+        assert_eq!(result.exit_code, None);
     }
 }

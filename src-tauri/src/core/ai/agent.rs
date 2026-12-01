@@ -42,9 +42,69 @@ use super::redaction::{redact_request, redact_sensitive_text};
 use super::stream::{active_streams, emit_stream_event, is_cancelled};
 use super::types::{
     AgentActionKind, AgentApprovalReasonCode, AgentLlmResponse, AgentStepAction, AgentStepPayload,
-    AgentStepStatus, AiChatRequest, AiMessage, AiMessageRole, AiStreamEventPayload,
+    AgentStepStatus, AiChatRequest, AiCommandCard, AiMessage, AiMessageRole, AiStreamEventPayload,
     AiTerminalTarget, AppendAiAuditRequest, CommandObservation, now_rfc3339, uuid,
 };
+
+/// Build persisted command cards from the commands an agent turn actually
+/// executed. Only completed/failed `execute_command` steps are included so a
+/// rejected or approval-pending command is never shown as executed.
+fn agent_step_command_cards(steps: &[AgentStepPayload]) -> Vec<AiCommandCard> {
+    steps
+        .iter()
+        .filter(|step| matches!(step.action.kind, AgentActionKind::ExecuteCommand))
+        .filter_map(|step| {
+            if matches!(
+                step.status,
+                AgentStepStatus::NeedsApproval | AgentStepStatus::Running
+            ) {
+                return None;
+            }
+            let command = step.action.command.as_deref()?.trim();
+            if command.is_empty() {
+                return None;
+            }
+            let observation = step.observation.as_ref();
+            let expected_effect = observation.map_or_else(
+                || match step.status {
+                    AgentStepStatus::Completed => "Command executed".to_string(),
+                    AgentStepStatus::Failed => "Command failed".to_string(),
+                    AgentStepStatus::Rejected => "Command rejected".to_string(),
+                    _ => String::new(),
+                },
+                |obs| {
+                    obs.exit_code.map_or_else(
+                        || "Command executed (exit status unknown)".to_string(),
+                        |code| format!("Exited with status {code}"),
+                    )
+                },
+            );
+            Some(AiCommandCard {
+                id: format!("agent-step-{}", step.step_index),
+                title: format!("Agent step {} — executed", step.step_index + 1),
+                command: command.to_string(),
+                explanation: step.thought.clone(),
+                risk_level: step.action.risk_level.clone(),
+                risk_reason: step.action.model_risk_reason.clone().or_else(|| {
+                    step.action
+                        .local_risk_reason_code
+                        .and_then(|code| serde_json::to_value(code).ok())
+                        .and_then(|value| value.as_str().map(str::to_string))
+                }),
+                expected_effect,
+                rollback: None,
+                category: None,
+                references: vec![],
+                target_terminal_session_id: step
+                    .action
+                    .target
+                    .as_ref()
+                    .map(|target| target.terminal_session_id.clone()),
+                target: step.action.target.clone(),
+            })
+        })
+        .collect()
+}
 
 fn build_initial_agent_conversation(
     request: &AiChatRequest,
@@ -596,6 +656,53 @@ fn parse_agent_tool_invocation(tool_calls: Vec<ToolCall>) -> AppResult<AgentTool
     }
 }
 
+/// Recover an agent tool call that a thinking model placed in its text or
+/// reasoning channel instead of emitting a structured tool call.
+///
+/// Only accepts a complete, unambiguous `execute_command` decision. Partial
+/// chunks or prose without a command are left to the existing fallback path.
+fn parse_streamed_tool_decision(text: &str) -> Option<AgentToolInvocation> {
+    let json = extract_json_object(text)?;
+    let response: AgentLlmResponse = serde_json::from_str(&json).ok()?;
+    match response.action.as_str() {
+        TOOL_EXECUTE_COMMAND => {
+            let command = response.command?.trim().to_string();
+            if command.is_empty() {
+                return None;
+            }
+            // Build the same arguments the structured tool would have supplied.
+            // Missing risk metadata is safe: the agent re-assesses command risk
+            // locally from the command text below.
+            let args = ExecuteCommandToolArgs {
+                thought: response.thought,
+                command,
+                target_terminal_session_id: response.target_terminal_session_id,
+                risk_level: response.risk_level.unwrap_or(RiskLevel::Medium),
+                risk_reason: response.risk_reason.unwrap_or_default(),
+            };
+            Some(AgentToolInvocation::ExecuteCommand {
+                // No native ToolCall exists for a text-only decision; use a
+                // synthetic id so the conversation ToolResponse can still be
+                // paired with this step.
+                tool_call: ToolCall {
+                    call_id: format!("streamed-{}", uuid::Uuid::new_v4()),
+                    fn_name: TOOL_EXECUTE_COMMAND.to_string(),
+                    fn_arguments: json!({}),
+                    thought_signatures: None,
+                },
+                args,
+            })
+        }
+        TOOL_FINAL_ANSWER => Some(AgentToolInvocation::FinalAnswer {
+            args: FinalAnswerToolArgs {
+                thought: response.thought,
+                answer: response.answer?,
+            },
+        }),
+        _ => None,
+    }
+}
+
 fn parsed_from_execute_tool(args: &ExecuteCommandToolArgs) -> AgentLlmResponse {
     AgentLlmResponse {
         thought: args.thought.clone(),
@@ -1106,13 +1213,45 @@ async fn run_agent_tool_step(
                     Some(Ok(ChatStreamEvent::ToolCallChunk(_))) => {}
                     Some(Ok(ChatStreamEvent::ThoughtSignatureChunk(_))) => {}
                     Some(Ok(ChatStreamEvent::End(end))) => {
+                        // `captured_into_tool_calls` consumes `end`, so take the
+                        // reasoning text first for the thinking-model fallback.
+                        let reasoning = end
+                            .captured_reasoning_content
+                            .clone()
+                            .unwrap_or_default();
                         let tool_calls = end.captured_into_tool_calls().unwrap_or_default();
-                        return parse_agent_tool_invocation(tool_calls).map_err(|error| {
-                            AppError::Config(format!(
-                                "{error}; streamed text fallback candidate length {}",
-                                raw_text.len()
-                            ))
-                        });
+                        match parse_agent_tool_invocation(tool_calls) {
+                            Ok(invocation) => return Ok(invocation),
+                            Err(error) => {
+                                // Thinking models (Qwen3, DeepSeek-R1, …) sometimes put the
+                                // whole tool decision into the reasoning channel and emit no
+                                // structured tool call. Do not throw that away: parse the
+                                // streamed text/reasoning locally so an execute_command hidden
+                                // in "thinking" still becomes an execution step.
+                                let mut candidates = Vec::new();
+                                if !raw_text.trim().is_empty() {
+                                    candidates.push(raw_text.clone());
+                                }
+                                if !reasoning.trim().is_empty() {
+                                    candidates.push(reasoning);
+                                }
+                                if let Some(invocation) = candidates
+                                    .iter()
+                                    .find_map(|text| parse_streamed_tool_decision(text))
+                                {
+                                    tracing::info!(
+                                        stream_id = %stream_id,
+                                        session_id = %session_id,
+                                        "Recovered AI agent tool call from streamed text/reasoning"
+                                    );
+                                    return Ok(invocation);
+                                }
+                                return Err(AppError::Config(format!(
+                                    "{error}; streamed text fallback candidate length {}",
+                                    raw_text.len()
+                                )));
+                            }
+                        }
                     }
                     None => {
                         return Err(AppError::Config(
@@ -1488,6 +1627,87 @@ mod tests {
                 assert_eq!(args.risk_reason, "read only");
             }
             AgentToolInvocation::FinalAnswer { .. } => panic!("expected execute_command"),
+        }
+    }
+
+    #[test]
+    fn executed_agent_steps_become_persisted_command_cards() {
+        let target = AiTerminalTarget {
+            terminal_session_id: "s1".to_string(),
+            connection_id: None,
+            label: "local".to_string(),
+            host: None,
+            username: None,
+            session_type: "local".to_string(),
+        };
+        let step = AgentStepPayload {
+            stream_id: "stream-1".to_string(),
+            session_id: Some("s1".to_string()),
+            step_index: 0,
+            thought: "inspect".to_string(),
+            action: AgentStepAction {
+                kind: AgentActionKind::ExecuteCommand,
+                command: Some("ls -la".to_string()),
+                target: Some(target),
+                risk_level: Some(RiskLevel::Low),
+                model_risk_level: Some(RiskLevel::Low),
+                local_risk_level: Some(RiskLevel::Low),
+                model_risk_reason: Some("read only".to_string()),
+                local_risk_reason_code: None,
+                approval_reason_code: None,
+                answer: None,
+            },
+            observation: Some(CommandObservation {
+                output: "a.txt".to_string(),
+                exit_code: Some(0),
+                duration_ms: 12,
+            }),
+            status: AgentStepStatus::Completed,
+            error: None,
+        };
+        let cards = agent_step_command_cards(&[step.clone()]);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].command, "ls -la");
+        assert_eq!(cards[0].target_terminal_session_id.as_deref(), Some("s1"));
+
+        let mut pending = step;
+        pending.status = AgentStepStatus::NeedsApproval;
+        assert!(agent_step_command_cards(&[pending]).is_empty());
+    }
+
+    #[test]
+    fn recovers_execute_command_hidden_in_reasoning_text() {
+        // Thinking models sometimes emit no structured tool call and put the
+        // entire decision into the reasoning channel.
+        let reasoning = "Let me inspect the files. {\"thought\":\"inspect\",\"action\":\"execute_command\",\"command\":\"ls -la\",\"riskLevel\":\"low\",\"riskReason\":\"read only\"}";
+        let invocation = parse_streamed_tool_decision(reasoning).expect("recovered command");
+        match invocation {
+            AgentToolInvocation::ExecuteCommand { args, .. } => {
+                assert_eq!(args.command, "ls -la");
+                assert_eq!(args.risk_level, RiskLevel::Low);
+            }
+            AgentToolInvocation::FinalAnswer { .. } => panic!("expected execute_command"),
+        }
+    }
+
+    #[test]
+    fn streamed_recovery_ignores_prose_without_a_command() {
+        assert!(parse_streamed_tool_decision("I will check the disk usage.").is_none());
+        assert!(parse_streamed_tool_decision(
+            "{\"thought\":\"x\",\"action\":\"execute_command\",\"command\":\"   \"}"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn recovers_final_answer_from_streamed_text() {
+        let invocation = parse_streamed_tool_decision(
+            "{\"thought\":\"done\",\"action\":\"final_answer\",\"answer\":\"All set\"}",
+        )
+        .expect("recovered answer");
+        match invocation {
+            AgentToolInvocation::FinalAnswer { args } => assert_eq!(args.answer, "All set"),
+            AgentToolInvocation::ExecuteCommand { .. } => panic!("expected final_answer"),
         }
     }
 
@@ -2377,7 +2597,11 @@ pub(super) async fn run_agent_stream(
         content: answer_text,
         created_at: now_rfc3339(),
         reasoning_content: None,
-        command_cards: vec![],
+        // Persist executed commands as command cards so reopening the history
+        // still shows what the agent did. Agent steps are stream-only and are
+        // not part of AiHistoryFile; without this the commands "disappear"
+        // from the conversation after a restart.
+        command_cards: agent_step_command_cards(&all_steps),
     };
 
     if settings.record_history {
@@ -2391,6 +2615,8 @@ pub(super) async fn run_agent_stream(
         }
     }
 
+    let command_cards = agent_step_command_cards(&all_steps);
+
     emit_stream_event(
         &app,
         &stream_id,
@@ -2401,7 +2627,7 @@ pub(super) async fn run_agent_stream(
             text_delta: None,
             reasoning_delta: None,
             message: Some(message),
-            command_cards: vec![],
+            command_cards,
             usage: None,
             error: None,
         },

@@ -6,8 +6,34 @@ This changelog is inferred from release bump commits in git history (for example
 
 ## [Unreleased]
 
+## [1.3.14] - 2026-12-01
+
+A maintenance release fixing command-loss paths in the built-in AI assistant and
+raw CLI sessions, plus rendering follow-ups. Not a 2.x sync.
+
 ### Fixed
 
+- **ai:** Recover command decisions that thinking models put in the reasoning
+  channel. Models such as Qwen3 and DeepSeek-R1 sometimes emit the whole
+  `execute_command` decision as text/reasoning instead of a structured tool
+  call. The agent treated that as "no tool call", fell back to the legacy JSON
+  request, and usually ended up rendering the intended command as a plain final
+  answer, so nothing ever executed. The streamed text and captured reasoning are
+  now parsed locally and a hidden `execute_command` becomes a real execution
+  step.
+- **ai:** Persist executed agent commands in the conversation history. Agent
+  steps are stream-only and were not part of the saved history, so after a
+  restart the commands an agent had run disappeared from the transcript. Each
+  executed command is now recorded as a command card on the assistant message
+  and returned with the `done` event. Commands that were only awaiting approval
+  or still running are not recorded, and rejected commands are never shown as
+  executed.
+- **terminal:** Report captured output from raw CLI (serial/network) sessions
+  as a successful result. When the device prompt could not be confirmed (idle
+  output, interactive wait, truncation), the whole command output was wrapped
+  into an `invalid_argument` error even though the command had run, so MCP and
+  AI callers saw a failure and discarded valid output. The captured text and its
+  completion note are now returned as a normal result with no exit status.
 - **terminal:** Avoid UI freezes when a TUI opens an image preview. The image
   addon re-decoded the full image for every Kitty placement, so tiled previews
   (yazi, opencode) blocked the WebView main thread. An idempotent postinstall
