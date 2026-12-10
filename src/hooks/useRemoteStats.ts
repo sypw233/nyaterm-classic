@@ -4,6 +4,8 @@ import { getRemoteStats } from "@/lib/remoteStats";
 import type { RemoteStats } from "@/types/global";
 
 const MAX_CONSECUTIVE_FAILURES = 3;
+const BACKOFF_BASE_MS = 5_000;
+const BACKOFF_MAX_MS = 60_000;
 
 interface OwnedRemoteStatsState {
   sessionId: string;
@@ -28,14 +30,20 @@ export function useRemoteStats(
 ): RemoteStatsState {
   const [state, setState] = useState<OwnedRemoteStatsState | null>(null);
   const statsCacheRef = useRef(new Map<string, RemoteStats>());
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const warmupRefreshRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const warmupRetrySessionRef = useRef<string | null>(null);
   const activeSessionRef = useRef<string | null>(null);
   const generationRef = useRef(0);
   const fetchingGenerationRef = useRef<number | null>(null);
   const failCountRef = useRef(0);
+  const backoffRef = useRef(BACKOFF_BASE_MS);
   const pollIntervalMs = Math.max(1, intervalSeconds) * 1000;
+  // Assigned by fetchStats after it is defined; lets fetchStats reschedule the
+  // next poll with success/failure backoff without a circular useCallback dep.
+  const scheduleNextPollRef = useRef<
+    (sessionId: string, generation: number, delayMs: number | null) => void
+  >(() => {});
   const requestedSessionId =
     enabled && activeSessionId && (liveSessionIds === null || liveSessionIds.has(activeSessionId))
       ? activeSessionId
@@ -73,6 +81,8 @@ export function useRemoteStats(
           isManualRefreshing: current?.sessionId === sessionId ? current.isManualRefreshing : false,
         }));
         failCountRef.current = 0;
+        backoffRef.current = BACKOFF_BASE_MS;
+        scheduleNextPollRef.current(sessionId, generation, pollIntervalMs);
 
         if (warmupRefreshRef.current) {
           clearTimeout(warmupRefreshRef.current);
@@ -102,6 +112,14 @@ export function useRemoteStats(
           error: true,
           isManualRefreshing: current?.sessionId === sessionId ? current.isManualRefreshing : false,
         }));
+
+        // Exponential backoff, and stop auto-polling entirely after repeated
+        // failures so a wedged SSH channel no longer queues one 15s probe every
+        // interval. A manual refresh (or session switch) restarts the circuit.
+        const backoff = backoffRef.current;
+        backoffRef.current = Math.min(BACKOFF_MAX_MS, backoff * 2);
+        const stopped = clearStats;
+        scheduleNextPollRef.current(sessionId, generation, stopped ? null : backoff);
         return null;
       } finally {
         if (fetchingGenerationRef.current === generation) {
@@ -117,8 +135,23 @@ export function useRemoteStats(
     [isCurrentRequest],
   );
 
+  // Wire fetchStats into the shared scheduler now that it is defined.
+  scheduleNextPollRef.current = (sessionId, generation, delayMs) => {
+    if (pollRef.current) {
+      clearTimeout(pollRef.current);
+      pollRef.current = null;
+    }
+    if (delayMs === null || !isCurrentRequest(sessionId, generation)) return;
+    pollRef.current = setTimeout(() => {
+      pollRef.current = null;
+      void fetchStats(sessionId, generation);
+    }, delayMs);
+  };
+
   const refresh = useCallback(() => {
     if (!requestedSessionId) return;
+    failCountRef.current = 0;
+    backoffRef.current = BACKOFF_BASE_MS;
     void fetchStats(requestedSessionId, generationRef.current, true);
   }, [fetchStats, requestedSessionId]);
 
@@ -136,7 +169,7 @@ export function useRemoteStats(
     fetchingGenerationRef.current = null;
 
     if (pollRef.current) {
-      clearInterval(pollRef.current);
+      clearTimeout(pollRef.current);
       pollRef.current = null;
     }
     if (warmupRefreshRef.current) {
@@ -145,6 +178,7 @@ export function useRemoteStats(
     }
 
     failCountRef.current = 0;
+    backoffRef.current = BACKOFF_BASE_MS;
     warmupRetrySessionRef.current = null;
 
     if (!requestedSessionId) {
@@ -161,15 +195,11 @@ export function useRemoteStats(
       isManualRefreshing: false,
     });
     void fetchStats(requestedSessionId, generation);
-    pollRef.current = setInterval(
-      () => void fetchStats(requestedSessionId, generation),
-      pollIntervalMs,
-    );
 
     return () => {
       if (generationRef.current === generation) generationRef.current += 1;
       if (pollRef.current) {
-        clearInterval(pollRef.current);
+        clearTimeout(pollRef.current);
         pollRef.current = null;
       }
       if (warmupRefreshRef.current) {

@@ -3248,6 +3248,7 @@
     "duplicateFailed": "Duplicate failed",
     "duplicateWithCommand": "Duplicate and Run Command",
     "fileSessionInUse": "Close dependent file tabs before disconnecting or reconnecting this session",
+    "forceClose": "Force Close (unresponsive tab)",
     "group": "Group",
     "ipCopied": "IP address copied",
     "lockTab": "Lock Tab",

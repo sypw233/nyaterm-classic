@@ -3245,6 +3245,7 @@
     "duplicateFailed": "工作階段複製失敗",
     "duplicateWithCommand": "複製並執行命令",
     "fileSessionInUse": "請先關閉依賴此工作階段的檔案標籤，再中斷或重新連線",
+    "forceClose": "強制關閉（標籤無回應時）",
     "group": "分組",
     "ipCopied": "伺服器 IP 已複製",
     "lockTab": "鎖定標籤",

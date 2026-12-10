@@ -2618,6 +2618,28 @@ function App() {
     [notifyLockedTabCloseBlocked, requestClosePane],
   );
 
+  // Emergency escape hatch for a wedged tab. The normal close path awaits
+  // cache flushes and enqueues SessionCommand::Close, which never drains when
+  // the session command queue is saturated. This path calls the backend's
+  // force_close_session (drops the session handle directly), ignores errors,
+  // and removes the tab from local state immediately so the UI is usable again.
+  const handleForceCloseSession = useCallback(
+    (tab: Tab) => {
+      for (const pane of collectSessionPanes(tab.root)) {
+        if (pane.paneKind === "terminal") {
+          void invoke("force_close_session", { sessionId: pane.sessionId }).catch(() => {});
+        } else if (pane.paneKind === "remote-desktop") {
+          void invoke(pane.type === "VNC" ? "close_vnc_session" : "close_rdp_session", {
+            sessionId: pane.sessionId,
+          }).catch(() => {});
+        }
+        clearSessionCommandHistory(pane.sessionId);
+      }
+      closeTabs([tab.id], { immediatePersist: true });
+    },
+    [closeTabs],
+  );
+
   const handleDisconnectSessionById = useCallback(
     async (sessionId: string) => {
       const tab = findTabBySessionId(tabs, sessionId);
@@ -3550,6 +3572,7 @@ function App() {
       onSplitSession: handleSplitSession,
       onUnsplit: handleUnsplit,
       onCloseSession: handleCloseSession,
+      onForceCloseSession: handleForceCloseSession,
       onCloseAll: handleCloseAllTabs,
       onCloseInactive: handleCloseInactiveTabs,
       onCloseRight: handleCloseRightTabs,
@@ -3578,6 +3601,7 @@ function App() {
       handleCloseInactiveTabs,
       handleCloseRightTabs,
       handleCloseWorkspaceTab,
+      handleForceCloseSession,
       handleConnectConnectionFromLeaf,
       handleConnectionError,
       handleDuplicateSession,

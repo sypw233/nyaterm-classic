@@ -3245,6 +3245,7 @@
     "duplicateFailed": "会话复制失败",
     "duplicateWithCommand": "复制并执行命令",
     "fileSessionInUse": "请先关闭依赖此会话的文件标签，再断开或重新连接",
+    "forceClose": "强制关闭（标签无响应时）",
     "group": "分组",
     "ipCopied": "服务器 IP 已复制",
     "lockTab": "锁定标签",

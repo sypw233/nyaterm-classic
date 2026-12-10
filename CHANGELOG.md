@@ -4,7 +4,40 @@ All notable changes to this project will be documented in this file.
 
 This changelog is inferred from release bump commits in git history (for example `chore: bump version to vX.Y.Z`) and grouped by Conventional Commit type.
 
-## [Unreleased]
+## [1.3.15] - 2026-12-10
+
+A maintenance release fixing terminal image previews and session-wedge paths.
+Not a 2.x sync.
+
+### Fixed
+
+- **monitoring:** Back off and stop remote-stats polling after repeated probe
+  failures. A failed 15-second SSH stats probe was retried every 3 seconds
+  indefinitely, keeping a probe permanently in flight and exhausting SSH
+  channels (`ConnectFailed`). Failures now use exponential backoff (5s to 60s)
+  and stop auto-polling after three consecutive failures; a manual refresh or
+  session switch restarts it.
+- **terminal:** Stop a saturated session command queue from wedging the UI.
+  Output ACKs, resize events and flow-control flips share one unbounded command
+  queue with no coalescing; a flood could reach hundreds of thousands of
+  pending commands and starve `Close`, making tabs impossible to close.
+  Lifecycle commands (`Close`, `DetachRenderer`, `AttachConfirmed`) now use a
+  separate priority channel that is drained first, including waking an I/O
+  loop parked on the bulk queue.
+- **terminal:** Add a "Force Close" action to the tab context menu for wedged
+  sessions. A session stuck behind that queue could keep the normal close path
+  waiting forever on a `Close` command that never drains. The new action drops
+  the session handle directly on the backend and removes the tab locally
+  without awaiting, so the workspace stays usable.
+- **terminal:** Keep inline Kitty images alive across full-screen TUI redraws.
+  Alternate-buffer images were evicted by counting only cells that still
+  carried the `HAS_EXTENDED` background flag, and the renderer skipped tiles
+  whose flag had been cleared. Programs such as opencode clear that flag on
+  every text/erase write while leaving the image cell metadata intact, so a
+  live preview could flash once and then disappear, leaving a black
+  placeholder. Postinstall patches now count and render image cells from the
+  sparse metadata map directly when the image is still in storage, so live
+  images stay visible while truly deleted images do not leave a ghost.
 
 ## [1.3.14] - 2026-12-01
 

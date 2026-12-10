@@ -1437,6 +1437,51 @@ pub async fn close_session(
     res
 }
 
+/// Emergency close for a wedged session.
+///
+/// The normal `close_session` enqueues `SessionCommand::Close` on the session's
+/// command channel and waits for the I/O loop to drain it. When that loop is
+/// stuck (for example, a remote exec probe waiting on its 15s timeout while
+/// the queue is already saturated), the Close command never runs and the UI
+/// can no longer close the tab. This command drops the session handle from the
+/// manager directly, which closes its command channel and makes every pending
+/// sender fail fast, without waiting on the I/O loop.
+#[tauri::command]
+pub async fn force_close_session(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<SessionManager>>,
+    session_id: String,
+) -> AppResult<bool> {
+    observability::log_event(StructuredLog {
+        level: StructuredLogLevel::Warn,
+        domain: "session.lifecycle".to_string(),
+        event: "session.force_close_requested".to_string(),
+        message: "Force-closing session without draining its command queue".to_string(),
+        ids: Some(serde_json::json!({ "session_id": session_id.clone() })),
+        data: None,
+        error: None,
+        client_timestamp: None,
+    });
+
+    let removed = state.remove_session(&session_id).await;
+
+    if let Some(cache) = app.try_state::<Arc<crate::cmd::path_completion::PathCompletionCache>>() {
+        cache.clear_session(&session_id);
+    }
+
+    let session_id_clone = session_id.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Ok(temp_dir) = app.path().temp_dir() {
+            let session_temp_dir = temp_dir.join("nyaterm").join(&session_id_clone);
+            if session_temp_dir.exists() {
+                let _ = tokio::fs::remove_dir_all(&session_temp_dir).await;
+            }
+        }
+    });
+
+    Ok(removed)
+}
+
 #[tauri::command]
 pub async fn list_sessions(
     state: tauri::State<'_, Arc<SessionManager>>,

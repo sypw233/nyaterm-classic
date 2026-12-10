@@ -43,10 +43,13 @@ const TARGETS = [
   {
     file: path.join(PACKAGE_DIR, "lib", "addon-image.mjs"),
     // ESM: render() fallback that repaints a tile from stale _extendedAttrs.
+    // Keep drawing a stale cell when its image is still in storage (a live
+    // placement whose HAS_EXTENDED flag a TUI redraw cleared). Skip cells
+    // whose image is gone so deleted images cannot leave a ghost.
     from:
       "if(g.getBg(I)&268435456)_=g._extendedAttrs[I]??X;else{let u=g._extendedAttrs[I];if(!u||u.imageId===void 0||u.imageId===-1)continue;_=u}",
     to:
-      "if(g.getBg(I)&268435456)_=g._extendedAttrs[I]??X;else continue;" + MARKER,
+      "if(g.getBg(I)&268435456)_=g._extendedAttrs[I]??X;else{let u=g._extendedAttrs[I];if(!u||u.imageId===void 0||u.imageId===-1||!this._images.get(u.imageId))continue;_=u}" + MARKER,
   },
   {
     file: path.join(PACKAGE_DIR, "lib", "addon-image.js"),
@@ -54,7 +57,7 @@ const TARGETS = [
     from:
       'if(268435456&A.getBg(i))s=null!==(t=A._extendedAttrs[i])&&void 0!==t?t:r;else{const e=A._extendedAttrs[i];if(!e||void 0===e.imageId||-1===e.imageId)continue;s=e}',
     to:
-      "if(268435456&A.getBg(i))s=null!==(t=A._extendedAttrs[i])&&void 0!==t?t:r;else continue;" + MARKER,
+      'if(268435456&A.getBg(i))s=null!==(t=A._extendedAttrs[i])&&void 0!==t?t:r;else{const e=A._extendedAttrs[i];if(!e||void 0===e.imageId||-1===e.imageId||!this._images.get(e.imageId))continue;s=e}' + MARKER,
   },
 ];
 

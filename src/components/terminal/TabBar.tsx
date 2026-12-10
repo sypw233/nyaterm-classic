@@ -109,6 +109,7 @@ interface TabBarProps {
   ) => void | Promise<void>;
   onUnsplit?: () => void;
   onCloseSession: (tab: Tab) => void | Promise<void>;
+  onForceCloseSession: (tab: Tab) => void | Promise<void>;
   onCloseAll: () => void | Promise<void>;
   onCloseInactive: (keepTabId: string) => void | Promise<void>;
   onCloseRight: (tabId: string) => void | Promise<void>;
@@ -338,6 +339,7 @@ function TabBar({
   onSplitSession,
   onUnsplit,
   onCloseSession,
+  onForceCloseSession,
   onCloseAll,
   onCloseInactive,
   onCloseRight,
@@ -1548,6 +1550,7 @@ function TabBar({
           onSplitSession={onSplitSession}
           onUnsplit={onUnsplit}
           onCloseSession={onCloseSession}
+          onForceCloseSession={onForceCloseSession}
           onCloseAll={() => setCloseAllDialogOpen(true)}
           onCloseInactive={onCloseInactive}
           onCloseRight={onCloseRight}

@@ -490,6 +490,9 @@ fn saturating_atomic_sub_u64(value: &AtomicU64, amount: u64) -> u64 {
 
 pub struct SessionCommandSender {
     sender: mpsc::UnboundedSender<SessionCommand>,
+    /// Lifecycle/control commands bypass the bulk queue so a flood of ACKs,
+    /// resizes or flow-control flips can never starve Close/Detach/Attach.
+    priority: mpsc::UnboundedSender<SessionCommand>,
     metrics: Arc<SessionCommandQueueMetrics>,
 }
 
@@ -497,6 +500,7 @@ impl Clone for SessionCommandSender {
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
+            priority: self.priority.clone(),
             metrics: self.metrics.clone(),
         }
     }
@@ -507,8 +511,22 @@ impl SessionCommandSender {
         &self,
         command: SessionCommand,
     ) -> Result<(), mpsc::error::SendError<SessionCommand>> {
+        // Lifecycle commands must jump the queue: when the bulk command channel
+        // is saturated, a Close enqueued behind thousands of AckOutput/Resize
+        // messages would never be drained, leaving tabs impossible to close.
+        let priority = matches!(
+            command,
+            SessionCommand::Close
+                | SessionCommand::DetachRenderer
+                | SessionCommand::AttachConfirmed { .. }
+        );
         let pending = self.metrics.reserve_enqueue();
-        match self.sender.send(command) {
+        let target = if priority {
+            &self.priority
+        } else {
+            &self.sender
+        };
+        match target.send(command) {
             Ok(()) => {
                 self.metrics.commit_enqueue(pending);
                 Ok(())
@@ -528,19 +546,41 @@ impl SessionCommandSender {
 
 pub struct SessionCommandReceiver {
     receiver: mpsc::UnboundedReceiver<SessionCommand>,
+    /// Lifecycle/control commands are drained before bulk commands.
+    priority: mpsc::UnboundedReceiver<SessionCommand>,
     metrics: Arc<SessionCommandQueueMetrics>,
 }
 
 impl SessionCommandReceiver {
     pub async fn recv(&mut self) -> Option<SessionCommand> {
-        let command = self.receiver.recv().await;
-        if command.is_some() {
+        // Drain priority commands first so Close cannot starve behind a flood
+        // of AckOutput/Resize/flow-control commands. select! also wakes a loop
+        // that is parked on the bulk channel when a priority command arrives.
+        if let Ok(command) = self.priority.try_recv() {
             self.metrics.mark_processed();
+            return Some(command);
         }
-        command
+        tokio::select! {
+            command = self.priority.recv() => {
+                if command.is_some() {
+                    self.metrics.mark_processed();
+                }
+                command
+            }
+            command = self.receiver.recv() => {
+                if command.is_some() {
+                    self.metrics.mark_processed();
+                }
+                command
+            }
+        }
     }
 
     pub fn try_recv(&mut self) -> Result<SessionCommand, mpsc::error::TryRecvError> {
+        if let Ok(command) = self.priority.try_recv() {
+            self.metrics.mark_processed();
+            return Ok(command);
+        }
         let command = self.receiver.try_recv();
         if command.is_ok() {
             self.metrics.mark_processed();
@@ -549,10 +589,14 @@ impl SessionCommandReceiver {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.receiver.is_empty()
+        self.receiver.is_empty() && self.priority.is_empty()
     }
 
     pub fn blocking_recv(&mut self) -> Option<SessionCommand> {
+        if let Ok(command) = self.priority.try_recv() {
+            self.metrics.mark_processed();
+            return Some(command);
+        }
         let command = self.receiver.blocking_recv();
         if command.is_some() {
             self.metrics.mark_processed();
@@ -576,13 +620,19 @@ pub fn session_command_channel(
     session_id: impl Into<String>,
 ) -> (SessionCommandSender, SessionCommandReceiver) {
     let (sender, receiver) = mpsc::unbounded_channel();
+    let (priority, priority_rx) = mpsc::unbounded_channel();
     let metrics = Arc::new(SessionCommandQueueMetrics::new(session_id.into()));
     (
         SessionCommandSender {
             sender,
+            priority,
             metrics: metrics.clone(),
         },
-        SessionCommandReceiver { receiver, metrics },
+        SessionCommandReceiver {
+            receiver,
+            priority: priority_rx,
+            metrics,
+        },
     )
 }
 
@@ -2382,5 +2432,29 @@ mod tests {
         assert!(content.contains("\"command\":\"exit\""));
 
         let _ = fs::remove_file(history_path);
+    }
+
+    #[test]
+    fn lifecycle_commands_jump_ahead_of_a_bulk_command_flood() {
+        let (tx, mut rx) = super::session_command_channel("wedge");
+        // Simulate a saturated bulk queue with a flood of ACKs.
+        for _ in 0..500 {
+            tx.send(SessionCommand::AckOutput { bytes: 1 }).unwrap();
+        }
+        // Close must be receivable before any of the flood.
+        tx.send(SessionCommand::Close).unwrap();
+        assert!(matches!(
+            rx.try_recv().expect("Close should be first"),
+            SessionCommand::Close
+        ));
+        // Detach/Attach are lifecycle control commands too.
+        tx.send(SessionCommand::DetachRenderer).unwrap();
+        assert!(matches!(
+            rx.try_recv().expect("Detach should be next"),
+            SessionCommand::DetachRenderer
+        ));
+        // The remaining bulk commands are still queued and processed in order.
+        let remaining = (0..500).filter(|_| rx.try_recv().is_ok()).count();
+        assert_eq!(remaining, 500);
     }
 }

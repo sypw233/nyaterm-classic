@@ -3245,6 +3245,7 @@
     "duplicateFailed": "복제 실패",
     "duplicateWithCommand": "복제 및 명령 실행",
     "fileSessionInUse": "이 세션에 의존하는 파일 탭을 닫은 후 연결을 끊거나 다시 연결하세요",
+    "forceClose": "강제 닫기 (탭 응답 없음)",
     "group": "그룹",
     "ipCopied": "IP 주소가 복사되었습니다",
     "lockTab": "탭 잠금",

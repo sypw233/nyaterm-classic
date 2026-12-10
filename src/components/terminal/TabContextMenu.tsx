@@ -16,6 +16,7 @@ import {
   MdLockOpen,
   MdMerge,
   MdPlayArrow,
+  MdPriorityHigh,
   MdRefresh,
   MdVerticalSplit,
 } from "react-icons/md";
@@ -70,6 +71,7 @@ interface TabContextMenuProps {
   ) => void | Promise<void>;
   onUnsplit?: () => void;
   onCloseSession: (tab: Tab) => void | Promise<void>;
+  onForceCloseSession: (tab: Tab) => void | Promise<void>;
   onCloseAll: () => void | Promise<void>;
   onCloseInactive: (keepTabId: string) => void | Promise<void>;
   onCloseRight: (tabId: string) => void | Promise<void>;
@@ -96,6 +98,7 @@ export default function TabContextMenu({
   onSplitSession,
   onUnsplit,
   onCloseSession,
+  onForceCloseSession,
   onCloseAll,
   onCloseInactive,
   onCloseRight,
@@ -428,6 +431,14 @@ export default function TabContextMenu({
         >
           <MdClose className={iconClass} />
           {t("tabCtx.close")}
+        </ContextMenuItem>
+
+        <ContextMenuItem
+          disabled={!canCloseTab}
+          onClick={() => void onForceCloseSession(tab)}
+        >
+          <MdPriorityHigh className={iconClass} />
+          {t("tabCtx.forceClose")}
         </ContextMenuItem>
 
         <ContextMenuItem onClick={() => void onCloseAll()}>
