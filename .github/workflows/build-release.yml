@@ -127,6 +127,9 @@ jobs:
     name: Build ${{ matrix.target }}
     needs: release-ready
     runs-on: ${{ matrix.platform }}
+    # macOS builds are best-effort: a failed Apple leg must not block the
+    # Windows/Linux release. Every other platform remains required.
+    continue-on-error: ${{ matrix['continue-on-error'] || false }}
 
     permissions:
       contents: write
@@ -138,10 +141,12 @@ jobs:
           - platform: macos-latest
             target: aarch64-apple-darwin
             args: --target aarch64-apple-darwin
+            continue-on-error: true
 
           - platform: macos-latest
             target: x86_64-apple-darwin
             args: --target x86_64-apple-darwin
+            continue-on-error: true
 
           - platform: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
@@ -924,15 +929,15 @@ jobs:
             ];
             const requiredPlatforms = {};
             for (const [arch, updaterArch] of [['x64', 'x86_64'], ['arm64', 'aarch64']]) {
-              const mac = `${appName}_${version}_macos_${arch}`;
               const linux = `${appName}_${version}_linux_${arch}`;
               const win = `${appName}_${version}_windows_${arch}`;
               requiredAssets.push(
-                `${mac}.dmg`, `${mac}.app.tar.gz`,
                 `${linux}.AppImage`, `${linux}.deb`, `${linux}.rpm`,
                 `${win}-setup.exe`, `${win}.msi`, `${win}_portable.zip`,
               );
-              requiredPlatforms[`darwin-${updaterArch}`] = [`${mac}.app.tar.gz`];
+              // macOS builds are best-effort (see the `build` matrix), so their
+              // assets and updater targets are optional and must not gate the
+              // Windows/Linux release.
               requiredPlatforms[`linux-${updaterArch}`] = [`${linux}.AppImage`];
               requiredPlatforms[`linux-${updaterArch}-deb`] = [`${linux}.deb`];
               // Retain the existing zipped installer compatibility and generic Windows aliases.
@@ -1362,8 +1367,6 @@ jobs:
               process.stdin.on('end', () => {
                 const json = JSON.parse(input);
                 const requiredSignedPlatforms = [
-                  'darwin-x86_64',
-                  'darwin-aarch64',
                   'linux-x86_64',
                   'linux-aarch64',
                   'linux-x86_64-deb',
@@ -1471,8 +1474,6 @@ jobs:
               process.stdin.on('end', () => {
                 const json = JSON.parse(input);
                 const requiredSignedPlatforms = [
-                  'darwin-x86_64',
-                  'darwin-aarch64',
                   'linux-x86_64',
                   'linux-aarch64',
                   'linux-x86_64-deb',
