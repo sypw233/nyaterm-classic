@@ -1,0 +1,227 @@
+name: Finalize Draft Release
+
+# Publish a draft release using assets that are already uploaded, without
+# rebuilding any platform. Useful when the build matrix partially failed
+# (e.g. the optional macOS legs) but the Windows/Linux installers are present.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Draft release tag to finalize (e.g. v1.3.15)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: finalize-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  APP_NAME: NyaTerm
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  finalize:
+    name: Finalize ${{ inputs.tag }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Rename, sign, validate and publish
+        uses: actions/github-script@v8
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          script: |
+            const tag = process.env.TAG;
+            const version = tag.replace(/^v/, '');
+            const appName = process.env.APP_NAME || 'NyaTerm';
+            const { owner, repo } = context.repo;
+            const token = process.env.GITHUB_TOKEN;
+
+            const releases = await github.paginate(github.rest.repos.listReleases, {
+              owner, repo, per_page: 100,
+            });
+            const release = releases.find(r => r.tag_name === tag);
+            if (!release?.draft) throw new Error(`No draft release found for ${tag}`);
+            const expectedPrerelease = tag.includes('-');
+            if (release.prerelease !== expectedPrerelease) {
+              throw new Error(`Release ${tag} has wrong prerelease flag`);
+            }
+            if (!(release.body || '').trim()) {
+              throw new Error(`Release ${tag} has an empty body`);
+            }
+
+            const listAssets = () => github.paginate(github.rest.repos.listReleaseAssets, {
+              owner, repo, release_id: release.id, per_page: 100,
+            });
+
+            function normalizeArch(name) {
+              const l = name.toLowerCase();
+              if (['aarch64', 'arm64', 'arm_64'].some(x => l.includes(x))) return 'aarch64';
+              if (['x86_64', 'x64', 'amd64'].some(x => l.includes(x))) return 'x86_64';
+              return null;
+            }
+
+            function getNewAssetName(assetName) {
+              if (assetName === 'latest.json') return null;
+              const isSig = assetName.endsWith('.sig');
+              const base = isSig ? assetName.slice(0, -4) : assetName;
+              const lower = base.toLowerCase();
+              if (lower.includes('win7') || lower.includes('windows-7') || lower.includes('windows_7')) return null;
+              const arch = normalizeArch(base);
+              if (!arch) return null;
+              let newName = null;
+              if (lower.endsWith('.dmg')) newName = `${appName}_${version}_macos_${arch}.dmg`;
+              else if (lower.endsWith('.app.tar.gz')) newName = `${appName}_${version}_macos_${arch}.app.tar.gz`;
+              else if (lower.endsWith('.appimage')) newName = `${appName}_${version}_linux_${arch}.AppImage`;
+              else if (lower.endsWith('.deb')) newName = `${appName}_${version}_linux_${arch}.deb`;
+              else if (lower.endsWith('.rpm')) newName = `${appName}_${version}_linux_${arch}.rpm`;
+              else if (lower.endsWith('-setup.exe')) newName = `${appName}_${version}_windows_${arch}-setup.exe`;
+              else if (lower.endsWith('.msi')) newName = `${appName}_${version}_windows_${arch}.msi`;
+              if (!newName) return null;
+              return isSig ? `${newName}.sig` : newName;
+            }
+
+            // 1. Normalize asset names (same mapping as build-release.yml).
+            let assets = await listAssets();
+            const existingNames = new Set(assets.map(a => a.name));
+            let renamed = 0;
+            for (const asset of assets) {
+              const newName = getNewAssetName(asset.name);
+              if (!newName || newName === asset.name || existingNames.has(newName)) continue;
+              console.log(`Renaming: ${asset.name} -> ${newName}`);
+              await github.rest.repos.updateReleaseAsset({
+                owner, repo, asset_id: asset.id, name: newName,
+              });
+              existingNames.add(newName);
+              renamed++;
+            }
+            console.log(`Renamed ${renamed} asset(s).`);
+
+            // 2. Generate latest.json from the signatures that are present.
+            assets = await listAssets();
+            const names = new Set(assets.map(a => a.name));
+
+            function mapSigToPlatforms(name) {
+              const base = name.replace(/\.sig$/, '');
+              const lower = name.toLowerCase();
+              const keys = [];
+              const arch = normalizeArch(name);
+              if (lower.endsWith('.app.tar.gz.sig')) {
+                if (arch === 'x86_64') keys.push('darwin-x86_64');
+                else if (arch === 'aarch64') keys.push('darwin-aarch64');
+              } else if (lower.endsWith('.appimage.sig')) {
+                if (arch === 'x86_64') keys.push('linux-x86_64');
+                else if (arch === 'aarch64') keys.push('linux-aarch64');
+              } else if (lower.endsWith('.deb.sig')) {
+                if (arch === 'x86_64') keys.push('linux-x86_64-deb');
+                else if (arch === 'aarch64') keys.push('linux-aarch64-deb');
+              } else if (lower.endsWith('_portable.zip.sig')) {
+                if (arch === 'x86_64') keys.push('windows-x86_64-portable');
+                else if (arch === 'aarch64') keys.push('windows-aarch64-portable');
+              } else if (lower.endsWith('-setup.exe.sig')) {
+                if (arch === 'x86_64') keys.push('windows-x86_64-nsis', 'windows-x86_64');
+                else if (arch === 'aarch64') keys.push('windows-aarch64-nsis', 'windows-aarch64');
+              } else if (lower.endsWith('.msi.sig')) {
+                if (arch === 'x86_64') keys.push('windows-x86_64-msi');
+                else if (arch === 'aarch64') keys.push('windows-aarch64-msi');
+              }
+              return { keys, base };
+            }
+
+            async function downloadText(asset) {
+              const res = await fetch(asset.url, {
+                headers: {
+                  Accept: 'application/octet-stream',
+                  Authorization: `Bearer ${token}`,
+                  'X-GitHub-Api-Version': '2022-11-28',
+                  'User-Agent': 'actions/github-script',
+                },
+                redirect: 'follow',
+              });
+              if (!res.ok) throw new Error(`Failed to download ${asset.name}: HTTP ${res.status}`);
+              return (await res.text()).trim();
+            }
+
+            const platforms = {};
+            for (const sig of assets.filter(a => a.name.endsWith('.sig'))) {
+              const { keys, base } = mapSigToPlatforms(sig.name);
+              if (!keys.length || !names.has(base)) continue;
+              const signature = await downloadText(sig);
+              for (const key of keys) {
+                platforms[key] = {
+                  signature,
+                  url: `https://github.com/${owner}/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(base)}`,
+                };
+              }
+            }
+
+            // macOS is optional; Windows/Linux signed targets are mandatory.
+            const required = [
+              'linux-x86_64-deb', 'linux-aarch64-deb',
+              'windows-x86_64', 'windows-aarch64',
+              'windows-x86_64-nsis', 'windows-aarch64-nsis',
+              'windows-x86_64-msi', 'windows-aarch64-msi',
+              'windows-x86_64-portable', 'windows-aarch64-portable',
+            ];
+            for (const key of required) {
+              if (!platforms[key]?.url || !platforms[key]?.signature) {
+                throw new Error(`latest.json is missing signed updater target: ${key}`);
+              }
+            }
+
+            const latest = {
+              version,
+              notes: release.body || '',
+              pub_date: release.published_at || new Date().toISOString(),
+              platforms,
+            };
+            const existingLatest = assets.find(a => a.name === 'latest.json');
+            if (existingLatest) {
+              await github.rest.repos.deleteReleaseAsset({ owner, repo, asset_id: existingLatest.id });
+            }
+            const content = JSON.stringify(latest, null, 2);
+            await github.rest.repos.uploadReleaseAsset({
+              owner, repo, release_id: release.id, name: 'latest.json', data: content,
+              headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(content) },
+            });
+            console.log(`Uploaded latest.json with ${Object.keys(platforms).length} platform(s).`);
+
+            // 3. Remove standalone .sig assets.
+            assets = await listAssets();
+            for (const sig of assets.filter(a => a.name.endsWith('.sig'))) {
+              console.log(`Deleting signature asset: ${sig.name}`);
+              await github.rest.repos.deleteReleaseAsset({ owner, repo, asset_id: sig.id });
+            }
+
+            // 4. Validate the required Windows/Linux assets and updater targets.
+            assets = await listAssets();
+            const byName = new Map(assets.map(a => [a.name, a]));
+            const requiredAssets = ['latest.json'];
+            for (const [arch, uArch] of [['x64', 'x86_64'], ['arm64', 'aarch64']]) {
+              const linux = `${appName}_${version}_linux_${arch}`;
+              const win = `${appName}_${version}_windows_${arch}`;
+              requiredAssets.push(
+                `${linux}.AppImage`, `${linux}.deb`, `${linux}.rpm`,
+                `${win}-setup.exe`, `${win}.msi`, `${win}_portable.zip`,
+              );
+            }
+            for (const name of requiredAssets) {
+              if (!byName.get(name)?.size) throw new Error(`Missing or empty required asset: ${name}`);
+            }
+            if (assets.some(a => a.name.endsWith('.sig'))) throw new Error('Standalone .sig assets remain.');
+            for (const key of required) {
+              const item = platforms[key];
+              const url = new URL(item.url);
+              const name = decodeURIComponent(url.pathname.split('/').pop());
+              if (!byName.get(name)?.size) throw new Error(`Updater target ${key} references a missing asset: ${name}`);
+            }
+            console.log(`Validated ${requiredAssets.length} required assets and all signed updater targets.`);
+
+            // 5. Publish.
+            await github.rest.repos.updateRelease({ owner, repo, release_id: release.id, draft: false });
+            console.log(`Published release ${tag}.`);
