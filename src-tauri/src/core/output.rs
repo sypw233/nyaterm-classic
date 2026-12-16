@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -17,6 +18,13 @@ const OUTPUT_CLOSE_FLUSH_MAX_BYTES: usize = 1024 * 1024;
 const OUTPUT_CATASTROPHIC_BACKLOG_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(test)]
 const OUTPUT_CATASTROPHIC_BACKLOG_BYTES: usize = OUTPUT_PAUSE_HIGH_WATERMARK_BYTES + 64 * 1024;
+
+/// A flow-paused session must not stay paused forever if the renderer wedges
+/// (e.g. a full-screen TUI saturating the WebView main thread and starving ACKs).
+/// After this long without the backlog draining to the low watermark, the
+/// watchdog force-resumes the source: briefly dropping output is preferable to
+/// a permanently frozen session that requires a force close.
+const FLOW_PAUSE_WATCHDOG: Duration = Duration::from_secs(5);
 
 type OutputSink = dyn Fn(TerminalOutputPayload) + Send + Sync + 'static;
 type RecentOutputHook = dyn Fn(&str) + Send + Sync + 'static;
@@ -38,6 +46,9 @@ struct OutputState {
     next_flush_id: u64,
     scheduled_flush_id: Option<u64>,
     flow_paused: bool,
+    /// Set when flow_paused flips to true; used by the watchdog to force a
+    /// resume if the renderer never catches up and acknowledges output.
+    flow_paused_at: Option<Instant>,
     catastrophic_close_sent: bool,
 }
 
@@ -265,30 +276,43 @@ impl SessionOutputCoalescer {
     }
 
     pub fn attach_confirmed(self: &Arc<Self>, ack: tokio::sync::oneshot::Sender<()>) {
-        let mut state = self.lock_state();
-        state.attached = true;
-        state.unacked_bytes = 0;
-        state.next_flush_id = state.next_flush_id.wrapping_add(1);
-        state.scheduled_flush_id = None;
+        // Drain at most one flood-sized batch while holding the state lock, so a
+        // racing PTY push cannot overtake the detached backlog (title/cwd state
+        // must stay ordered). Crucially the drain is BOUNDED: a large backlog no
+        // longer monopolises the single SSH I/O-loop task that runs this call.
+        // Remaining bytes go through the normal scheduled-flush path.
+        let (flow_change, schedule_timer) = {
+            let mut state = self.lock_state();
+            state.attached = true;
+            state.unacked_bytes = 0;
+            state.next_flush_id = state.next_flush_id.wrapping_add(1);
+            state.scheduled_flush_id = None;
 
-        // Attach may race PTY push. Serialize against every other sink
-        // emission, then hold the state lock while draining; a competing push
-        // queues after the detached backlog instead of overtaking it before
-        // the renderer settles/publishes title state.
-        let mut drained = Vec::new();
-        while let Some(payload) = take_pending_batch(&mut state) {
-            self.note_recent_output(&payload);
-            drained.push(payload);
-        }
-        let emit_guard = self.lock_emit();
-        for payload in drained {
-            (self.sink)(payload);
-        }
-        drop(emit_guard);
-        let flow_change = update_flow_state(&mut state);
-        drop(state);
+            let payload = take_pending_batch_limit(&mut state, OUTPUT_FLOOD_BATCH_BYTES);
+            if let Some(payload) = payload {
+                // Keep the state lock held across the emit to preserve replay
+                // ordering; emit_payload takes emit_lock internally.
+                self.emit_payload(payload);
+            }
+
+            let flow_change = update_flow_state(&mut state);
+            let schedule_timer = if state.attached && !state.pending.is_empty() {
+                state.next_flush_id = state.next_flush_id.wrapping_add(1);
+                let flush_id = state.next_flush_id;
+                state.scheduled_flush_id = Some(flush_id);
+                Some(flush_id)
+            } else {
+                None
+            };
+            (flow_change, schedule_timer)
+        };
 
         self.send_flow_change(flow_change);
+        if let Some(flush_id) = schedule_timer {
+            self.schedule_flush(flush_id);
+        }
+        // Acknowledge only after the first batch reaches the sink, preserving
+        // the existing contract while never blocking on the whole backlog.
         let _ = ack.send(());
     }
 
@@ -381,7 +405,7 @@ impl SessionOutputCoalescer {
         }
     }
 
-    fn send_flow_change(&self, flow_change: Option<bool>) {
+    fn send_flow_change(self: &Arc<Self>, flow_change: Option<bool>) {
         let Some(paused) = flow_change else {
             return;
         };
@@ -389,11 +413,50 @@ impl SessionOutputCoalescer {
             return;
         };
         let command = if paused {
+            // Remember when the pause began so a watchdog can force a resume if
+            // the renderer never drains the backlog. A stale watchdog is ignored
+            // when flow_paused_at no longer matches (normal resume or re-pause).
+            let paused_at = self.lock_state().flow_paused_at;
+            if let Some(at) = paused_at {
+                self.schedule_flow_watchdog(at);
+            }
             SessionCommand::PauseOutput
         } else {
             SessionCommand::ResumeOutput
         };
         let _ = tx.send(command);
+    }
+
+    /// Force a resume if a flow-paused session has not drained to the low
+    /// watermark within FLOW_PAUSE_WATCHDOG. Without this, a wedged renderer
+    /// that never acknowledges output leaves the source paused forever.
+    fn schedule_flow_watchdog(self: &Arc<Self>, paused_at: Instant) {
+        let output = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            sleep(FLOW_PAUSE_WATCHDOG).await;
+            output.fire_flow_watchdog(paused_at);
+        });
+    }
+
+    fn fire_flow_watchdog(self: &Arc<Self>, paused_at: Instant) {
+        let flow_change = {
+            let mut state = self.lock_state();
+            if !state.flow_paused || state.flow_paused_at != Some(paused_at) {
+                return;
+            }
+            tracing::warn!(
+                pending_bytes = state.pending_bytes,
+                unacked_bytes = state.unacked_bytes,
+                "Flow-control watchdog force-resuming a wedged session"
+            );
+            state.flow_paused = false;
+            state.flow_paused_at = None;
+            // Drop stale ACK accounting so the next update cannot immediately
+            // re-pause; output may be dropped, which is the intended tradeoff.
+            state.unacked_bytes = 0;
+            Some(false)
+        };
+        self.send_flow_change(flow_change);
     }
 
     fn send_close_for_overflow(&self) {
@@ -430,11 +493,20 @@ fn flush_all_from_state(state: &mut OutputState) -> FlushResult {
 }
 
 fn take_pending_batch(state: &mut OutputState) -> Option<TerminalOutputPayload> {
+    take_pending_batch_limit(state, batch_limit(state))
+}
+
+/// Like `take_pending_batch`, but with an explicit byte cap. Used by attach to
+/// bound how much detached backlog is emitted in a single I/O-loop turn.
+fn take_pending_batch_limit(
+    state: &mut OutputState,
+    max_bytes: usize,
+) -> Option<TerminalOutputPayload> {
     if state.pending.is_empty() {
         return None;
     }
 
-    let mut remaining = batch_limit(state);
+    let mut remaining = max_bytes;
 
     // Fast path: the steady state is a single chunk that fits in the batch.
     // Move its String into the payload instead of copying it into a fresh
@@ -535,9 +607,11 @@ fn update_flow_state(state: &mut OutputState) -> Option<bool> {
     let backlog = state.pending_bytes.saturating_add(state.unacked_bytes);
     if !state.flow_paused && backlog >= OUTPUT_PAUSE_HIGH_WATERMARK_BYTES {
         state.flow_paused = true;
+        state.flow_paused_at = Some(Instant::now());
         Some(true)
     } else if state.flow_paused && backlog <= OUTPUT_RESUME_LOW_WATERMARK_BYTES {
         state.flow_paused = false;
+        state.flow_paused_at = None;
         Some(false)
     } else {
         None
@@ -807,7 +881,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn attach_ack_waits_until_every_detached_batch_reaches_the_sink() {
+    async fn attach_acks_after_first_bounded_batch_and_drains_rest_async() {
         let (emitted, sink) = collect_sink();
         let output = SessionOutputCoalescer::with_sink(sink);
         output.push_owned("a".repeat(OUTPUT_FLOOD_BATCH_BYTES));
@@ -815,11 +889,17 @@ mod tests {
 
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         output.attach_confirmed(ack_tx);
+        // The attach must acknowledge promptly instead of waiting for the whole
+        // detached backlog: a large backlog used to wedge the SSH I/O loop.
         ack_rx.await.expect("attach acknowledgement");
 
-        let emitted = emitted.lock().unwrap();
-        assert!(emitted.len() >= 2);
+        // The remaining backlog drains through the scheduled flush path.
+        let total = OUTPUT_FLOOD_BATCH_BYTES * 2;
+        let emitted_bytes = wait_for_emitted_bytes(&emitted, total).await;
+        assert_eq!(emitted_bytes, total);
         let combined = emitted
+            .lock()
+            .unwrap()
             .iter()
             .map(|payload| payload.data.as_str())
             .collect::<String>();
@@ -1018,6 +1098,38 @@ mod tests {
         assert_eq!(payload.bytes, 14);
         assert!(state.pending.is_empty());
         assert_eq!(state.pending_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn flow_watchdog_force_resumes_a_stalled_pause() {
+        let (_emitted, sink) = collect_sink();
+        let (cmd_tx, mut cmd_rx) = session_command_channel("watchdog-test");
+        let output = SessionOutputCoalescer::with_flow_sink(cmd_tx, sink);
+
+        output.attach();
+        // Push enough to cross the pause high-water mark. This emits PauseOutput
+        // and records flow_paused_at.
+        output.push_owned("x".repeat(OUTPUT_PAUSE_HIGH_WATERMARK_BYTES));
+        assert!(matches!(
+            cmd_rx.recv().await,
+            Some(SessionCommand::PauseOutput)
+        ));
+
+        let paused_at = output.lock_state().flow_paused_at.expect("pause timestamp");
+        assert!(output.lock_state().flow_paused);
+
+        // Simulate the watchdog firing after the deadline with no ACKs arriving.
+        output.fire_flow_watchdog(paused_at);
+        assert!(!output.lock_state().flow_paused);
+        assert!(output.lock_state().flow_paused_at.is_none());
+        assert!(matches!(
+            cmd_rx.recv().await,
+            Some(SessionCommand::ResumeOutput)
+        ));
+
+        // A second, stale fire must not emit another ResumeOutput.
+        output.fire_flow_watchdog(paused_at);
+        assert!(cmd_rx.try_recv().is_err());
     }
 
     #[test]

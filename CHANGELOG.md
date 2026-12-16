@@ -4,6 +4,31 @@ All notable changes to this project will be documented in this file.
 
 This changelog is inferred from release bump commits in git history (for example `chore: bump version to vX.Y.Z`) and grouped by Conventional Commit type.
 
+## [1.3.16] - 2026-12-16
+
+A maintenance release fixing an SSH session wedge when a full-screen TUI is
+running. Not a 2.x sync.
+
+### Fixed
+
+- **terminal:** Prevent a full-screen TUI from wedging an SSH session. When a
+  renderer was attached after output had accumulated, `AttachConfirmed` drained
+  the entire detached backlog and emitted it synchronously on the SSH I/O loop.
+  A program that repaints continuously (for example opencode) could keep that
+  loop busy draining, starving the command queue until input, ACKs and even
+  `Close` stopped being processed — leaving the tab frozen with only a blinking
+  cursor and requiring a force close. Backlog replay is now bounded to one batch
+  per I/O-loop turn, with the remainder handed to the scheduled flush path, and
+  the attach is acknowledged as soon as the first batch reaches the renderer.
+- **terminal:** Add a flow-control watchdog. A session paused by output
+  backpressure relied entirely on the renderer acknowledging output to resume;
+  if the WebView main thread stalled, the source stayed paused forever. A pause
+  older than five seconds is now force-resumed (dropping stale output if
+  needed), so a stalled renderer cannot freeze a session permanently.
+- **terminal:** Route output ACKs and flow-control flips through the priority
+  command channel alongside lifecycle commands, so a saturated bulk queue can
+  no longer delay the signal that resumes a paused session.
+
 ## [1.3.15] - 2026-12-10
 
 A maintenance release fixing terminal image previews and session-wedge paths.

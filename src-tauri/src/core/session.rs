@@ -511,14 +511,18 @@ impl SessionCommandSender {
         &self,
         command: SessionCommand,
     ) -> Result<(), mpsc::error::SendError<SessionCommand>> {
-        // Lifecycle commands must jump the queue: when the bulk command channel
-        // is saturated, a Close enqueued behind thousands of AckOutput/Resize
-        // messages would never be drained, leaving tabs impossible to close.
+        // Lifecycle and flow-control commands must jump the queue: when the bulk
+        // command channel is saturated, a Close — or an AckOutput/ResumeOutput
+        // that would release a flow-paused source — enqueued behind thousands of
+        // messages would never be drained, leaving tabs wedged.
         let priority = matches!(
             command,
             SessionCommand::Close
                 | SessionCommand::DetachRenderer
                 | SessionCommand::AttachConfirmed { .. }
+                | SessionCommand::PauseOutput
+                | SessionCommand::ResumeOutput
+                | SessionCommand::AckOutput { .. }
         );
         let pending = self.metrics.reserve_enqueue();
         let target = if priority {
@@ -2148,6 +2152,39 @@ mod tests {
             cmd_rx.recv().await,
             Some(SessionCommand::AckOutput { bytes: 4096 })
         ));
+    }
+
+    #[test]
+    fn flow_control_and_ack_commands_bypass_the_bulk_queue() {
+        let (cmd_tx, mut cmd_rx) = session_command_channel("priority-routing");
+        // Fill the bulk queue with ordinary writes.
+        for _ in 0..8 {
+            cmd_tx
+                .send(SessionCommand::Write {
+                    data: vec![b'x'],
+                    raw: false,
+                    automated: false,
+                    origin: super::InputOrigin::Keyboard,
+                    sensitivity: super::InputSensitivity::Normal,
+                })
+                .expect("enqueue bulk write");
+        }
+        // Flow-control commands must jump ahead of the bulk backlog.
+        cmd_tx
+            .send(SessionCommand::AckOutput { bytes: 1 })
+            .expect("enqueue ack");
+        cmd_tx
+            .send(SessionCommand::ResumeOutput)
+            .expect("enqueue resume");
+
+        match cmd_rx.recv().expect("first command") {
+            super::SessionCommand::AckOutput { bytes } => assert_eq!(bytes, 1),
+            other => panic!("expected priority AckOutput first, got {other:?}"),
+        }
+        match cmd_rx.recv().expect("second command") {
+            super::SessionCommand::ResumeOutput => {}
+            other => panic!("expected priority ResumeOutput second, got {other:?}"),
+        }
     }
 
     #[test]
