@@ -4,6 +4,14 @@ import { logger } from "@/lib/logger";
 const DEFAULT_RETRY_BASE_MS = 250;
 const DEFAULT_RETRY_MAX_MS = 5_000;
 const DEFAULT_FAILURE_LOG_INTERVAL_MS = 30_000;
+/**
+ * A single `ack_session_output` IPC can hang while the session I/O loop is
+ * busy (e.g. a full-screen TUI repaint). The coordinator keeps exactly one
+ * batch in flight, so a never-settling invokeAck would block every later ACK
+ * forever, starving the backend's flow control until a watchdog fires. Bound
+ * each in-flight ACK so a stuck IPC is treated as a failed batch and retried.
+ */
+const DEFAULT_ACK_INFLIGHT_TIMEOUT_MS = 2_000;
 
 interface OutputAckCoordinatorTimers {
   setTimeout: (callback: () => void, delay: number) => ReturnType<typeof setTimeout>;
@@ -18,6 +26,7 @@ interface OutputAckCoordinatorOptions {
   retryBaseMs?: number;
   retryMaxMs?: number;
   failureLogIntervalMs?: number;
+  ackInFlightTimeoutMs?: number;
 }
 
 export interface OutputAckFailureDetails {
@@ -62,12 +71,18 @@ interface RetryTimer {
   handle: ReturnType<typeof setTimeout>;
 }
 
+interface InFlightTimer {
+  leaseId: number;
+  handle: ReturnType<typeof setTimeout>;
+}
+
 interface SessionAckState {
   sessionId: string;
   activeLeaseId: number | null;
   leases: Map<number, AckLeaseState>;
   leaseOrder: number[];
   inFlight: AckBatch | null;
+  inFlightTimer: InFlightTimer | null;
   retryTimer: RetryTimer | null;
   lastFailureLogAt: number | null;
   suppressedFailures: number;
@@ -87,6 +102,7 @@ export class OutputAckCoordinator {
   private readonly retryBaseMs: number;
   private readonly retryMaxMs: number;
   private readonly failureLogIntervalMs: number;
+  private readonly ackInFlightTimeoutMs: number;
   private nextLeaseId = 1;
 
   constructor(private readonly options: OutputAckCoordinatorOptions) {
@@ -94,6 +110,7 @@ export class OutputAckCoordinator {
     this.retryBaseMs = options.retryBaseMs ?? DEFAULT_RETRY_BASE_MS;
     this.retryMaxMs = options.retryMaxMs ?? DEFAULT_RETRY_MAX_MS;
     this.failureLogIntervalMs = options.failureLogIntervalMs ?? DEFAULT_FAILURE_LOG_INTERVAL_MS;
+    this.ackInFlightTimeoutMs = options.ackInFlightTimeoutMs ?? DEFAULT_ACK_INFLIGHT_TIMEOUT_MS;
   }
 
   acquire(sessionId: string, generation: number): OutputAckLease {
@@ -157,6 +174,7 @@ export class OutputAckCoordinator {
       leases: new Map(),
       leaseOrder: [],
       inFlight: null,
+      inFlightTimer: null,
       retryTimer: null,
       lastFailureLogAt: null,
       suppressedFailures: 0,
@@ -173,6 +191,13 @@ export class OutputAckCoordinator {
     this.pump(state);
   }
 
+  private clearInFlightTimer(state: SessionAckState, leaseId: number): void {
+    if (state.inFlightTimer?.leaseId === leaseId) {
+      this.timers.clearTimeout(state.inFlightTimer.handle);
+      state.inFlightTimer = null;
+    }
+  }
+
   private closeLease(state: SessionAckState, leaseId: number): void {
     const lease = state.leases.get(leaseId);
     if (!lease || lease.disposed) return;
@@ -182,6 +207,7 @@ export class OutputAckCoordinator {
     if (state.activeLeaseId === leaseId) {
       state.activeLeaseId = null;
     }
+    this.clearInFlightTimer(state, leaseId);
     if (state.retryTimer?.leaseId === leaseId) {
       this.timers.clearTimeout(state.retryTimer.handle);
       state.retryTimer = null;
@@ -190,7 +216,13 @@ export class OutputAckCoordinator {
   }
 
   private pump(state: SessionAckState): void {
-    if (state.inFlight !== null || state.retryTimer !== null) return;
+    if (
+      state.inFlight !== null ||
+      state.inFlightTimer !== null ||
+      state.retryTimer !== null
+    ) {
+      return;
+    }
     this.pruneCompletedLeases(state);
 
     for (const leaseId of state.leaseOrder) {
@@ -207,6 +239,17 @@ export class OutputAckCoordinator {
         lease.finalAttemptAvailable = false;
       }
       state.inFlight = { leaseId, bytes };
+      // Bound the in-flight IPC. If the session I/O loop is busy and the
+      // `ack_session_output` invoke never settles, failBatch releases the slot
+      // so subsequent ACKs keep flowing instead of wedging the coordinator.
+      state.inFlightTimer = {
+        leaseId,
+        handle: this.timers.setTimeout(() => {
+          if (state.inFlightTimer?.leaseId !== leaseId) return;
+          if (state.inFlight?.leaseId !== leaseId) return;
+          this.failBatch(state, leaseId, bytes, new Error("Output acknowledgement IPC timed out"));
+        }, this.ackInFlightTimeoutMs),
+      };
       void Promise.resolve()
         .then(() => this.options.invokeAck(state.sessionId, bytes))
         .then(
@@ -222,6 +265,7 @@ export class OutputAckCoordinator {
 
   private completeBatch(state: SessionAckState, leaseId: number): void {
     if (state.inFlight?.leaseId !== leaseId) return;
+    this.clearInFlightTimer(state, leaseId);
     state.inFlight = null;
     const lease = state.leases.get(leaseId);
     if (lease) {
@@ -232,6 +276,7 @@ export class OutputAckCoordinator {
 
   private failBatch(state: SessionAckState, leaseId: number, bytes: number, error: unknown): void {
     if (state.inFlight?.leaseId !== leaseId) return;
+    this.clearInFlightTimer(state, leaseId);
     state.inFlight = null;
     const lease = state.leases.get(leaseId);
     if (!lease) {
@@ -301,6 +346,7 @@ export class OutputAckCoordinator {
 
   private pruneCompletedLeases(state: SessionAckState): void {
     const inFlightLeaseId = state.inFlight?.leaseId;
+    const inFlightTimerLeaseId = state.inFlightTimer?.leaseId;
     const retryLeaseId = state.retryTimer?.leaseId;
     state.leaseOrder = state.leaseOrder.filter((leaseId) => {
       const lease = state.leases.get(leaseId);
@@ -309,6 +355,7 @@ export class OutputAckCoordinator {
         lease.disposed &&
         lease.pendingBytes === 0 &&
         inFlightLeaseId !== leaseId &&
+        inFlightTimerLeaseId !== leaseId &&
         retryLeaseId !== leaseId;
       if (completed) {
         state.leases.delete(leaseId);
@@ -323,6 +370,7 @@ export class OutputAckCoordinator {
       state.activeLeaseId === null &&
       state.leases.size === 0 &&
       state.inFlight === null &&
+      state.inFlightTimer === null &&
       state.retryTimer === null &&
       this.sessions.get(state.sessionId) === state
     ) {

@@ -324,4 +324,36 @@ describe("OutputAckCoordinator", () => {
     lease.dispose();
     expect(coordinator.snapshot("session-stress").retryTimers).toBe(0);
   });
+
+  it("recovers when an in-flight ACK IPC never settles", async () => {
+    const { advanceToNextTimer, calls, coordinator, failures, timers } = createHarness();
+    const lease = coordinator.acquire("session-wedged", 1);
+
+    lease.ack(256);
+    await settle();
+    expect(calls).toHaveLength(1);
+    expect(timers.size).toBe(1);
+
+    // The invokeAck promise never settles. The in-flight watchdog must still
+    // release the single ACK slot and schedule a retry so later ACKs flow.
+    expect([...timers.values()][0]?.delay).toBe(2_000);
+    advanceToNextTimer(); // fire the 2000ms in-flight timeout
+    await settle();
+
+    expect(failures).toHaveBeenCalledTimes(1);
+    expect(failures.mock.calls[0]?.[0]).toMatchObject({
+      sessionId: "session-wedged",
+      bytes: 256,
+    });
+
+    lease.ack(128);
+    advanceToNextTimer(); // fire the retry backoff timer
+    await settle();
+    expect(calls.map(({ bytes }) => bytes)).toEqual([256, 384]);
+
+    calls[1].deferred.resolve();
+    await settle();
+    lease.dispose();
+    expect(coordinator.snapshot("session-wedged").pendingBytes).toBe(0);
+  });
 });
